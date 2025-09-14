@@ -156,6 +156,19 @@ def init(
             description=tool_instance.invoke.__doc__,
         )
 
+    # Optionally register semantic-layer tools if enabled (lazy and optional)
+    try:
+        log.logger("init").info("semantic: attempting registration (import + config)")
+        from dremioai.semantic import maybe_register_semantic  # type: ignore
+        enabled, num = maybe_register_semantic(mcp)
+        if enabled:
+            log.logger("init").info(f"semantic: enabled with {num} models")
+        else:
+            log.logger("init").info("semantic: not enabled (check config semantic_layer.enabled)")
+    except Exception as e:
+        # Surface this at info so it's visible in default logs
+        log.logger("init").info(f"semantic: registration skipped due to error: {e!r}")
+
     for resource in tools.get_resources(For=mode):
         resource_instance = resource()
         mcp.add_resource(

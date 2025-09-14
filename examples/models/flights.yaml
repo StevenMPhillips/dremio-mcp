@@ -1,0 +1,16 @@
+version: 0.1
+name: flights
+table: Samples.dremio.com.flights
+description: Sample flights model
+
+time_dimension: dep_time
+
+dimensions:
+  origin: { expr: "origin" }
+  destination: { expr: "dest" }
+  carrier: { expr: "carrier" }
+
+measures:
+  total_flights: { agg: count }
+  avg_distance:  { agg: avg, expr: "distance" }
+

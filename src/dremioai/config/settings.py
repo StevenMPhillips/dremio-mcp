@@ -143,6 +143,8 @@ class Dremio(BaseModel):
     ]
     raw_pat: Optional[str] = Field(default=None, alias="pat")
     raw_project_id: Optional[ProjectId] = Field(default=None, alias="project_id")
+    user: Optional[str] = Field(default=None, description="Username for Dremio Software authentication")
+    password: Optional[str] = Field(default=None, description="Password for Dremio Software authentication")
     enable_search: Optional[bool] = Field(
         default=False,
         alias=AliasChoices("enable_search", "enable_experimental"),
@@ -239,6 +241,21 @@ class Prometheus(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
 
 
+
+class FlightConfig(BaseModel):
+    host: Optional[str] = None
+    port: Optional[int] = None
+    model_config = ConfigDict(validate_assignment=True)
+
+
+class SemanticLayer(BaseModel):
+    enabled: Optional[bool] = False
+    models_dir: Optional[str] = None
+    reflect_schema: Optional[bool] = True
+    flight: Optional[FlightConfig] = None
+    model_config = ConfigDict(validate_assignment=True)
+
+
 def _resolve_executable(executable: str) -> str:
     executable = Path(executable).expanduser()
     if not executable.is_absolute():
@@ -278,6 +295,7 @@ class Settings(BaseSettings):
     prometheus: Optional[Prometheus] = Field(default=None)
     langchain: Optional[LangChain] = Field(default=None)
     beeai: Optional[BeeAI] = Field(default=None)
+    semantic_layer: Optional[SemanticLayer] = Field(default=None)
     model_config = SettingsConfigDict(
         env_file=".env",
         env_nested_delimiter="__",

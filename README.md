@@ -112,9 +112,9 @@ Note: the uri is api endpoint associated with your environment:
 - For Dremio cloud based in the EMEA region (https://app.eu.dremio.cloud)	use `https://api.eu.dremio.cloud` or use the short hand `prodemea`
 - For SW/K8S deployments use https://<coordinator‑host>:<9047 or custom port>
 
-Note: For security purposes, if you don't want the PAT to leak into your shell history file, create a file with your PAT in it and give it as an argument to the dremio config. 
+Note: For security purposes, if you don't want the PAT to leak into your shell history file, create a file with your PAT in it and give it as an argument to the dremio config.
 
-Example: 
+Example:
 
 ```shell
 $ uv run dremio-mcp-server config create dremioai \
@@ -124,7 +124,7 @@ $ uv run dremio-mcp-server config create dremioai \
 
 2. Download and install Claude Desktop ([Claude](https://claude.ai/download))
 
-Note: Claude has system requirements, such as node.js, please validate your system requirements with Claude official documentation. 
+Note: Claude has system requirements, such as node.js, please validate your system requirements with Claude official documentation.
 
 3. Create the Claude config file using
 
@@ -236,6 +236,56 @@ And then add this section
 
 This will pickup the default location of MCP server config file. It can also be passed in the `args` section above as `"--config-file", "<custom config file>"` after `run`
 
+
+## Semantic Layer (BSL) (optional)
+
+This optional feature lets you define simple YAML semantic models and query them through new MCP tools. It's fully opt‑in and loaded only when enabled.
+
+Enable in two steps:
+
+1) Install optional dependencies
+```bash
+uv pip install -e ".[semantic]"
+```
+
+2) Add this to your MCP server config (default: `~/.config/dremioai/config.yaml`)
+```yaml
+semantic_layer:
+  enabled: true
+  models_dir: "~/.config/dremioai/models"
+  reflect_schema: true
+  flight:
+    host: "data.dremio.cloud"  # or your Software host
+    port: 443                   # 32010 for Software by default
+```
+Dremio authentication (PAT for Cloud or user/password for Software) is taken from the existing `dremio:` section of this config.
+
+Model YAML schema (example) — place files in `models_dir` (see `examples/models/flights.yaml`):
+```yaml
+version: 0.1
+name: flights
+table: MySpace.MyFolder.flights
+description: Demo flight model
+
+time_dimension: dep_time
+
+dimensions:
+  origin: { expr: "origin" }
+  destination: { expr: "dest" }
+  carrier: { expr: "carrier" }
+
+measures:
+  total_flights: { agg: count }
+  avg_distance:  { agg: avg, expr: "distance" }
+```
+
+New MCP tools when enabled:
+- `semantic/list_models`
+- `semantic/get_model`
+- `semantic/query_model`
+
+See more: docs/semantic_layer.md
+
 # Logging
 
 The Dremio MCP server automatically writes log files to platform-specific directories following operating system conventions. This helps with troubleshooting and monitoring the server's operation.
@@ -263,14 +313,14 @@ The log files are stored in the following locations based on your operating syst
 
 By default, the MCP server logs to the logfile mentioned above. To control it further, you can use the following environment variables and command line options:
 
-1. **Use JSON format**: `JSON_LOGGING=1` or pass `--enable-json-logging` for structured JSON logs 
+1. **Use JSON format**: `JSON_LOGGING=1` or pass `--enable-json-logging` for structured JSON logs
 2. **Disable file logging**: pass `--no-log-to-file` to disable writing logs to file
 
 Example:
 ```shell
 $ uv run dremio-mcp-server run --no-log-to-file --enable-json-logging
 
-# OR 
+# OR
 
 $ uv run dremio-mcp-server run --enable-json-logging
 ```
