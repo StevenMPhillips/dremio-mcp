@@ -1,0 +1,32 @@
+version: 0.1
+name: flights_delays
+table: Samples.dremio.com.flights
+description: Example model demonstrating simple BSL expressions (on-time rate, avg delays)
+
+time_dimension: dep_time
+
+dimensions:
+  carrier: { expr: "carrier" }
+  origin:  { expr: "origin" }
+  destination: { expr: "dest" }
+
+measures:
+  total_flights: { agg: count }
+  avg_arr_delay: { agg: avg, expr: "arrdelay" }
+  avg_dep_delay: { agg: avg, expr: "depdelay" }
+
+  # Fraction of flights arriving on time (arrdelay <= 0)
+  on_time_rate:
+    expr: (_.arrdelay <= 0).mean()
+    description: Fraction of flights with arrival delay <= 0
+
+  # Multi-line computed metric combining punctuality into an index (0-100)
+  performance_index:
+    expr: |
+      (
+        (1 - ((_.arrdelay > 0).mean())) * 0.7
+        +
+        (1 - ((_.depdelay > 0).mean())) * 0.3
+      ) * 100
+    description: "Weighted on-time performance index (70% arrival, 30% departure)"
+
