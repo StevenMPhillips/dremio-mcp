@@ -6,7 +6,7 @@ from typing import Any, Dict
 # Lazy imports inside functions to avoid hard deps during normal test runs
 
 
-def _flight_connect(host: str, port: int, token: str | None = None, user: str | None = None, password: str | None = None):
+def _flight_connect(host: str, port: int, token: str | None = None, user: str | None = None, password: str | None = None, prefer_token: bool = True):
     from adbc_driver_flightsql.dbapi import connect as flightsql_connect
     from adbc_driver_flightsql import DatabaseOptions
 
@@ -14,14 +14,17 @@ def _flight_connect(host: str, port: int, token: str | None = None, user: str | 
     scheme = "grpc+tls" if int(port) == 443 else "grpc"
     uri = f"{scheme}://{host}:{port}"
     db_kwargs: dict = {}
-    # Auth options: prefer token when provided; otherwise username/password if provided
-    if token:
+    # Auth precedence can be controlled by prefer_token flag
+    if prefer_token and token:
         # Use the standard authorization header for bearer PATs
         db_kwargs[DatabaseOptions.AUTHORIZATION_HEADER.value] = f"Bearer {token}"
     elif user and password:
         # Use the correct option names for Flight SQL username/password auth
         db_kwargs["username"] = user
         db_kwargs["password"] = password
+    elif token:
+        # If only token present and prefer_token is False, still attempt token
+        db_kwargs[DatabaseOptions.AUTHORIZATION_HEADER.value] = f"Bearer {token}"
     # No conn_kwargs used currently; defaults are fine
     return flightsql_connect(uri, db_kwargs=db_kwargs)
 
@@ -38,12 +41,25 @@ def _ibis_table_from_path(path: str, reflect: bool, flight_kwargs: Dict[str, Any
     db_schema = ".".join(parts[:-1]) or None
     table = parts[-1]
     if reflect:
-        conn = _flight_connect(**flight_kwargs)
+        # Try PAT first (Authorization header); on UNAUTHENTICATED, retry with username/password
+        from adbc_driver_manager import ProgrammingError
         try:
-            pa_schema = _reflect_pyarrow_schema(conn, table, db_schema)
-            sch = from_pyarrow_schema(pa_schema)
-        finally:
-            conn.close()
+            conn = _flight_connect(prefer_token=True, **flight_kwargs)
+            try:
+                pa_schema = _reflect_pyarrow_schema(conn, table, db_schema)
+                sch = from_pyarrow_schema(pa_schema)
+            finally:
+                conn.close()
+        except ProgrammingError as e:
+            if "UNAUTHENTICATED" in str(e):
+                conn = _flight_connect(prefer_token=False, **flight_kwargs)
+                try:
+                    pa_schema = _reflect_pyarrow_schema(conn, table, db_schema)
+                    sch = from_pyarrow_schema(pa_schema)
+                finally:
+                    conn.close()
+            else:
+                raise
         return ibis.table(name=path, schema=sch)
     # Non-reflection mode: use provided override schema when available
     if override_schema is not None:
