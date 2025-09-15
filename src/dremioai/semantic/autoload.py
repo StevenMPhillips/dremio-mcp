@@ -40,14 +40,49 @@ def _load_yaml_cfg(default_path: Path) -> Dict[str, Any]:
 
 
 def _flight_cfg_from(dremio_cfg: Dict[str, Any], sem_cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Derive Flight SQL connection args for Cloud or Software."""
-    uri = (dremio_cfg.get("uri") or "").lower()
-    is_cloud = "dremio.cloud" in uri or "/api.dremio.cloud" in uri
-    host = sem_cfg.get("flight", {}).get("host") or ("data.dremio.cloud" if is_cloud else "localhost")
-    port = int(sem_cfg.get("flight", {}).get("port") or (443 if is_cloud else 32010))
+    """Derive Flight SQL connection args for Cloud or Software.
+
+    Rules:
+    - Prefer PAT (token) over username/password when both are configured (auth precedence only)
+    - Do NOT assume PAT implies Cloud; both Cloud and Software can use PAT
+    - Host/port resolution order:
+      1) semantic_layer.flight.{host,port} if provided
+      2) If dremio.uri indicates Cloud, default host=data.dremio.cloud, port=443
+      3) Otherwise, derive host from dremio.uri hostname (if any), default port=32010
+      4) Fallback to localhost:32010
+    """
+    raw_uri = (dremio_cfg.get("uri") or "").strip()
+    uri_l = raw_uri.lower()
+    is_cloud_uri = "dremio.cloud" in uri_l or "/api.dremio.cloud" in uri_l
     token = dremio_cfg.get("pat")
     user = dremio_cfg.get("user")
     password = dremio_cfg.get("password")
+
+    # 1) Explicit overrides
+    flight_over = sem_cfg.get("flight", {}) or {}
+    host = flight_over.get("host")
+    port = flight_over.get("port")
+
+    if not host:
+        if is_cloud_uri:
+            # 2) Cloud defaults from URI
+            host = "data.dremio.cloud"
+            port = 443
+        else:
+            # 3) Derive host from URI for Software, default port 32010
+            host = "localhost"
+            try:
+                from urllib.parse import urlparse
+                parsed = urlparse(raw_uri)
+                if parsed.hostname:
+                    host = parsed.hostname
+            except Exception:
+                pass
+            port = 32010
+
+    # Normalize port
+    port = int(port or (443 if is_cloud_uri else 32010))
+
     return dict(host=host, port=port, token=token, user=user, password=password)
 
 

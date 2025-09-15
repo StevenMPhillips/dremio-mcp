@@ -6,33 +6,57 @@ import re
 
 def execute_sql(sql: str, host: str, port: int, token: str | None, user: str | None, password: str | None):
     from adbc_driver_flightsql.dbapi import connect as flightsql_connect
+    from adbc_driver_flightsql import DatabaseOptions
+    from adbc_driver_manager import ProgrammingError
 
     # Build Flight SQL URI and db kwargs matching the loader
     scheme = "grpc+tls" if int(port) == 443 else "grpc"
     uri = f"{scheme}://{host}:{port}"
-    db_kwargs: dict[str, Any] = {}
-    if token:
-        db_kwargs["adbc_option_authentication_token"] = token
-    elif user and password:
-        db_kwargs["username"] = user
-        db_kwargs["password"] = password
 
-    conn = flightsql_connect(uri, db_kwargs=db_kwargs)
+    def _connect(use_token: bool):
+        db_kwargs: dict[str, Any] = {}
+        if use_token and token:
+            db_kwargs[DatabaseOptions.AUTHORIZATION_HEADER.value] = f"Bearer {token}"
+        elif user and password:
+            db_kwargs["username"] = user
+            db_kwargs["password"] = password
+        return flightsql_connect(uri, db_kwargs=db_kwargs)
+
+    # Prefer PAT; on UNAUTHENTICATED and if creds exist, retry with user/password
     try:
-        cur = conn.cursor()
+        conn = _connect(use_token=True)
         try:
-            # Ensure SQL is a plain string and fix dotted identifiers regardless of source
-            sql = _fix_dotted_identifiers(str(sql))
-            cur.execute(sql)
-            tbl = cur.fetch_arrow_table()
-        finally:
+            cur = conn.cursor()
             try:
-                cur.close()
-            except Exception:
-                pass
-        return tbl.to_pandas()
-    finally:
-        conn.close()
+                sql = _fix_dotted_identifiers(str(sql))
+                cur.execute(sql)
+                tbl = cur.fetch_arrow_table()
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            return tbl.to_pandas()
+        finally:
+            conn.close()
+    except ProgrammingError as e:
+        if "UNAUTHENTICATED" in str(e) and user and password:
+            conn = _connect(use_token=False)
+            try:
+                cur = conn.cursor()
+                try:
+                    sql = _fix_dotted_identifiers(str(sql))
+                    cur.execute(sql)
+                    tbl = cur.fetch_arrow_table()
+                finally:
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
+                return tbl.to_pandas()
+            finally:
+                conn.close()
+        raise
 
 
 def _fix_dotted_identifiers(sql: str) -> str:

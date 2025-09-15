@@ -8,6 +8,7 @@ from typing import Any, Dict
 
 def _flight_connect(host: str, port: int, token: str | None = None, user: str | None = None, password: str | None = None):
     from adbc_driver_flightsql.dbapi import connect as flightsql_connect
+    from adbc_driver_flightsql import DatabaseOptions
 
     # adbc_driver_flightsql.dbapi.connect(uri, db_kwargs=None, conn_kwargs=None, **kwargs)
     scheme = "grpc+tls" if int(port) == 443 else "grpc"
@@ -15,7 +16,8 @@ def _flight_connect(host: str, port: int, token: str | None = None, user: str | 
     db_kwargs: dict = {}
     # Auth options: prefer token when provided; otherwise username/password if provided
     if token:
-        db_kwargs["adbc_option_authentication_token"] = token
+        # Use the standard authorization header for bearer PATs
+        db_kwargs[DatabaseOptions.AUTHORIZATION_HEADER.value] = f"Bearer {token}"
     elif user and password:
         # Use the correct option names for Flight SQL username/password auth
         db_kwargs["username"] = user
