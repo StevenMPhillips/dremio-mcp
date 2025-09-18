@@ -94,6 +94,8 @@ If your client supports MCP tools directly, call the tool named `semantic_query_
 - filters or where: array of simple conditions or a single condition (implementation-dependent; strings or dicts)
 - time_range: { start?: string, end?: string, grain?: string }
 - order_by: [[field, direction]] where direction is "asc" | "desc"
+- having: post-aggregation filters on measures; either an array of simple dicts like `{ "measure": "avg_distance", "op": ">", "value": 500 }` or strings like `"avg_distance > 500"`. Internally, we apply these as HAVING (or a WHERE on an aggregated subquery).
+
 - limit: number
 
 Example invocation:
