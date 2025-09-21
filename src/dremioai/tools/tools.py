@@ -341,6 +341,328 @@ class RunSqlQuery(Tools):
             }
 
 
+
+class CreateSemanticModel(Tools):
+    For: ClassVar[Annotated[ToolType, ToolType.FOR_SELF | ToolType.FOR_DATA_PATTERNS]]
+
+    @staticmethod
+    def ensure_no_dml(s: str):
+        """
+        Allow DDL (CREATE/ALTER/DROP, etc.) but disallow DML unless explicitly enabled.
+        DML blocked: INSERT, UPDATE, DELETE, TRUNCATE, MERGE, COPY INTO.
+        """
+        if settings.instance().dremio.allow_dml:
+            return
+        if re.search(r"\b(insert|update|delete|truncate|merge|copy\s+into)\b", s, re.IGNORECASE):
+            raise ValueError(
+                "The query contains a DML statement. DML (INSERT/UPDATE/DELETE/TRUNCATE/MERGE/COPY INTO) is not allowed."
+            )
+
+    @secured
+    @with_metrics
+    async def invoke(self, s: str) -> Dict[str, Union[List[Dict[Any, Any]] | str]]:
+        """
+        Create or manage a "de-facto" semantic model using Dremio UDTFs. Executes SQL (including DDL).
+
+        Authoring guidance (Minimal Semantic Layer via UDTFs):
+        - Expose each model as a single table function (UDTF) that joins facts→dims, aggregates ONCE
+          at the chosen grain, and returns additive components (e.g., *_sum, *_cnt) plus convenience
+          derived metrics.
+        - Define boolean dim_* parameters to control the grain (which dimensions to group by).
+        - Return both components and friendly derived metrics; clients may recompute derived metrics when
+          rolling up further.
+        - Filters inside the UDTF are the only way to filter pre-aggregation. Filters applied outside (in the
+          caller's WHERE) run after the UDTF has aggregated and can only reference dimension columns that are
+          part of the grouping (dim_* = TRUE). Filtering on a dimension not in the grouping yields incorrect
+          results because that column is emitted as a NULL constant in the current implementation.
+
+        Important: Use RETURN to provide the SELECT body for table functions (not AS).
+
+        Example (Yellow Taxi UDTF creation; correct RETURN syntax):
+          CREATE OR REPLACE FUNCTION semantic_layer.yellow_taxi_eval(
+            dim_pickup_zone BOOLEAN,
+            dim_dropoff_zone BOOLEAN,
+            dim_payment_type BOOLEAN,
+            dim_vendor BOOLEAN,
+            dim_day BOOLEAN,
+            start_ts TIMESTAMP,
+            end_ts TIMESTAMP,
+            pickup_filter VARCHAR,
+            dropoff_filter VARCHAR
+          )
+          RETURNS TABLE(
+            pickup_zone VARCHAR,
+            dropoff_zone VARCHAR,
+            payment_type VARCHAR,
+            vendor VARCHAR,
+            day DATE,
+            total_amount_sum DOUBLE,
+            total_amount_cnt INTEGER,
+            trips_cnt INTEGER,
+            avg_total_amount DOUBLE
+          )
+          RETURN
+          SELECT
+            CASE WHEN dim_pickup_zone THEN pickup_zone ELSE NULL END AS pickup_zone,
+            CASE WHEN dim_dropoff_zone THEN dropoff_zone ELSE NULL END AS dropoff_zone,
+            CASE WHEN dim_payment_type THEN payment_type ELSE NULL END AS payment_type,
+            CASE WHEN dim_vendor THEN vendor_id ELSE NULL END AS vendor,
+            CASE WHEN dim_day THEN CAST(pickup_datetime AS DATE) ELSE NULL END AS day,
+            SUM(total_amount) AS total_amount_sum,
+            COUNT(total_amount) AS total_amount_cnt,
+            COUNT(*) AS trips_cnt,
+            SUM(total_amount) * 1.0 / NULLIF(COUNT(total_amount), 0) AS avg_total_amount
+          FROM samples.datalake.yellow_taxi_trips
+          WHERE
+            (start_ts IS NULL OR pickup_datetime >= start_ts) AND
+            (end_ts IS NULL OR pickup_datetime < end_ts) AND
+            (pickup_filter IS NULL OR pickup_zone = pickup_filter) AND
+            (dropoff_filter IS NULL OR dropoff_zone = dropoff_filter)
+          GROUP BY
+            CASE WHEN dim_pickup_zone THEN pickup_zone ELSE NULL END,
+            CASE WHEN dim_dropoff_zone THEN dropoff_zone ELSE NULL END,
+            CASE WHEN dim_payment_type THEN payment_type ELSE NULL END,
+            CASE WHEN dim_vendor THEN vendor_id ELSE NULL END,
+            CASE WHEN dim_day THEN CAST(pickup_datetime AS DATE) ELSE NULL END;
+
+        You can use any DDL you need (CREATE/ALTER/DROP FUNCTION ...). DML remains restricted unless enabled.
+
+        Args:
+            s: SQL DDL/utility statements to create or modify a UDTF-based semantic model.
+        """
+        CreateSemanticModel.ensure_no_dml(s)
+        try:
+            s = f"/* dremioai: submitter={self.__class__.__name__} */\n{s}"
+            df = await sql.run_query(query=s, use_df=True)
+            return {"result": df.to_dict(orient="records")}
+        except RuntimeError as e:
+            return {"error": str(e), "message": "The statement failed. Please check the syntax and try again"}
+
+
+class QuerySemanticModel(Tools):
+    For: ClassVar[Annotated[ToolType, ToolType.FOR_SELF | ToolType.FOR_DATA_PATTERNS]]
+
+    @staticmethod
+    def ensure_no_dml(s: str):
+        if settings.instance().dremio.allow_dml:
+            return
+        if re.search(r"\b(insert|update|delete|truncate|merge|copy\s+into)\b", s, re.IGNORECASE):
+            raise ValueError("The query contains a DML statement. DML is not allowed.")
+
+    @secured
+    @with_metrics
+    async def invoke(self, s: str) -> Dict[str, Union[List[Dict[Any, Any]] | str]]:
+        """
+        Query a UDTF-based semantic model. Executes SQL (including DDL), returning results.
+
+        How to query UDTFs (few-shot guidance):
+        - Choose the grain via boolean dim_* parameters. The UDTF aggregates ONCE at that grain and returns
+          additive components (e.g., *_sum, *_cnt) along with convenience derived metrics.
+        - If you further roll up outside the UDTF (e.g., to month), recompute averages from components:
+          SUM(x_sum) * 1.0 / NULLIF(SUM(x_cnt), 0).
+        - Use named-argument invocation syntax: function_name(param => value, ...). Every parameter must be
+          supplied, even when NULL. This avoids ordering mistakes and makes grain booleans explicit.
+        - Filters applied outside the UDTF (in the caller's WHERE) run after aggregation and can only reference
+          dimension columns that are part of the grouping (dim_* = TRUE). Filtering on a dimension not included
+          in the grouping yields incorrect results because that column is emitted as a NULL constant. To filter
+          pre-aggregation (fact-level predicates), push the filters inside the UDTF.
+        - For % of total and parent/overall comparisons, use window functions with smaller partitions.
+
+        Example (Yellow Taxi; using named-argument syntax, every parameter required even if NULL):
+          SELECT pickup_zone, total_amount_sum AS total_revenue
+          FROM TABLE(semantic_layer.yellow_taxi_eval(
+                dim_pickup_zone => FALSE,
+                dim_dropoff_zone => FALSE,
+
+                dim_payment_type => FALSE,
+                dim_vendor => FALSE,
+                dim_day => TRUE,
+                start_ts => TIMESTAMP '2023-07-01',
+                end_ts => TIMESTAMP '2023-08-01',
+                pickup_filter => NULL,
+                dropoff_filter => 'Airports'
+          ))
+          WHERE pickup_zone IS NOT NULL
+          ORDER BY total_revenue DESC
+          FETCH FIRST 20 ROWS ONLY;
+
+        Additional examples:
+          -- Correct: filtering outside on a grouped dimension (pickup_zone included in grain)
+          SELECT pickup_zone, total_amount_sum AS total_revenue
+          FROM TABLE(semantic_layer.yellow_taxi_eval(
+                dim_pickup_zone => TRUE,
+                dim_dropoff_zone => FALSE,
+                dim_payment_type => FALSE,
+                dim_vendor => FALSE,
+                dim_day => TRUE,
+                start_ts => TIMESTAMP '2023-07-01',
+                end_ts => TIMESTAMP '2023-08-01',
+                pickup_filter => NULL,
+                dropoff_filter => NULL
+          ))
+          WHERE pickup_zone = 'Airports'
+          ORDER BY total_revenue DESC
+          FETCH FIRST 20 ROWS ONLY;
+
+          -- WARNING: Wrong results when filtering on a non-grouped dimension
+          -- Here dropoff_zone is emitted as NULL (dim_dropoff_zone = FALSE), so this filter removes all rows
+          SELECT dropoff_zone, total_amount_sum AS total_revenue
+          FROM TABLE(semantic_layer.yellow_taxi_eval(
+                dim_pickup_zone => TRUE,
+                dim_dropoff_zone => FALSE,
+                dim_payment_type => FALSE,
+                dim_vendor => FALSE,
+                dim_day => TRUE,
+                start_ts => TIMESTAMP '2023-07-01',
+                end_ts => TIMESTAMP '2023-08-01',
+                pickup_filter => NULL,
+                dropoff_filter => NULL
+          ))
+          WHERE dropoff_zone = 'Airports';
+
+          -- Instead, push the filter inside the UDTF for pre-aggregation filtering without grouping by dropoff_zone
+          SELECT pickup_zone, total_amount_sum AS total_revenue
+          FROM TABLE(semantic_layer.yellow_taxi_eval(
+                dim_pickup_zone => TRUE,
+                dim_dropoff_zone => FALSE,
+                dim_payment_type => FALSE,
+                dim_vendor => FALSE,
+                dim_day => TRUE,
+                start_ts => TIMESTAMP '2023-07-01',
+                end_ts => TIMESTAMP '2023-08-01',
+                pickup_filter => NULL,
+                dropoff_filter => 'Airports'
+          ));
+
+        """
+
+        QuerySemanticModel.ensure_no_dml(s)
+        try:
+            s = f"/* dremioai: submitter={self.__class__.__name__} */\n{s}"
+            df = await sql.run_query(query=s, use_df=True)
+            return {"result": df.to_dict(orient="records")}
+        except RuntimeError as e:
+            return {"error": str(e), "message": "The query failed. Please check the syntax and try again"}
+
+
+class ListFunctions(Tools):
+    For: ClassVar[Annotated[ToolType, ToolType.FOR_SELF | ToolType.FOR_DATA_PATTERNS]]
+
+    @secured
+    @with_metrics
+    async def invoke(self, schema: Optional[str] = None) -> Dict[str, Union[List[Dict[Any, Any]] | str]]:
+        """
+        List user-defined functions.
+
+        Strategy:
+        1) Prefer querying sys.user_defined_functions for reliable results across engines/versions
+           (optionally filter by schema prefix).
+        2) Fallback to SHOW FUNCTIONS with context if sys.* returns empty or is unavailable.
+
+        - To list functions in a specific namespace, provide schema (e.g., "semantic_layer" or "source.space").
+          For sys.*, we filter by name prefix. For SHOW, we set SQL context.
+
+        Args:
+            schema: Optional namespace to use to filter or set context.
+        """
+        try:
+            # First try sys.user_defined_functions for consistent listing
+            base_q = (
+                "/* dremioai: submitter=ListFunctions */\n"
+                "SELECT name, argList, returnType, createdAt, modifiedAt, owner\n"
+                "FROM sys.user_defined_functions"
+            )
+            q = base_q
+            # Add a cautious prefix filter if schema provided (simple LIKE, avoid injection)
+            if schema and re.fullmatch(r"[A-Za-z0-9_ .@\-]+", schema):
+                # Support both unquoted and quoted schema prefixes in the 'name' column
+                like_unquoted = schema + ".%"
+                like_quoted = f'"{schema}".%'
+                q = (
+                    base_q
+                    + "\nWHERE name LIKE '" + like_unquoted.replace("'", "''") + "' OR name LIKE '"
+                    + like_quoted.replace("'", "''") + "'"
+                )
+            df = await sql.run_query(query=q, use_df=True)
+            if df is not None and not df.empty:
+                return {"result": df.to_dict(orient="records")}
+
+            # Fallback to SHOW FUNCTIONS with context
+            q2 = "/* dremioai: submitter=ListFunctions */\nSHOW FUNCTIONS"
+            if schema:
+                ctx = [p for p in schema.split(".") if p]
+                query_obj = sql.Query(sql=q2, context=ctx)
+                df2 = await sql.run_query(query=query_obj, use_df=True)
+            else:
+                df2 = await sql.run_query(query=q2, use_df=True)
+            return {"result": [] if df2 is None else df2.to_dict(orient="records")}
+        except RuntimeError as e:
+            return {"error": str(e), "message": "Listing functions failed. Please check the syntax and try again"}
+
+
+class DescribeFunction(Tools):
+    For: ClassVar[Annotated[ToolType, ToolType.FOR_SELF | ToolType.FOR_DATA_PATTERNS]]
+
+    @secured
+    @with_metrics
+    async def invoke(self, function_name: str, schema: Optional[str] = None) -> Dict[str, Union[List[Dict[Any, Any]] | str]]:
+        """
+        Describe a function.
+
+        Strategy:
+        1) Prefer sys.user_defined_functions for reliable metadata (args, returnType, owner, timestamps, sql).
+        2) Fallback to DESC FUNCTION for human-readable schema if available.
+
+        Args:
+            function_name: The function's name (qualified or unqualified).
+            schema: Optional schema/space to qualify the function if unqualified.
+        """
+        try:
+            # Build candidate names
+            fn = function_name.strip()
+            if not fn:
+                return {"error": "Empty function name", "message": "Provide a non-empty function name"}
+            candidates = []
+            if "." in fn or fn.startswith('"'):
+                candidates = [fn]
+            elif schema:
+                candidates = [f"{schema}.{fn}", f'"{schema}".{fn}']
+            else:
+                candidates = [fn]
+
+            # Try sys.user_defined_functions first
+            names_list = ",".join(["'" + n.replace("'", "''") + "'" for n in candidates])
+            base_q = (
+                "/* dremioai: submitter=DescribeFunction */\n"
+                "SELECT name, argList, returnType, createdAt, modifiedAt, owner, sql\n"
+                "FROM sys.user_defined_functions\n"
+                f"WHERE name IN ({names_list})"
+            )
+            df = await sql.run_query(query=base_q, use_df=True)
+
+            if (df is None or df.empty) and ("." not in fn and not schema):
+                # Attempt suffix match if only bare name was provided
+                like_suffix = f"%.{fn}"
+                like_suffix_q = (
+                    "/* dremioai: submitter=DescribeFunction */\n"
+                    "SELECT name, argList, returnType, createdAt, modifiedAt, owner, sql\n"
+                    "FROM sys.user_defined_functions\n"
+                    f"WHERE name LIKE '{like_suffix.replace("'", "''")}'"
+                )
+                df = await sql.run_query(query=like_suffix_q, use_df=True)
+
+            if df is not None and not df.empty:
+                return {"result": df.to_dict(orient="records")}
+
+            # Fallback to DESC FUNCTION for human-readable details
+            fq_name = candidates[0]
+            q = f"/* dremioai: submitter=DescribeFunction */\nDESC FUNCTION {fq_name}"
+            df2 = await sql.run_query(query=q, use_df=True)
+            return {"result": df2.to_dict(orient="records")}
+        except RuntimeError as e:
+            return {"error": str(e), "message": "Describe function failed. Please check the function name and try again"}
+
+
 class BuildUsageReport(Tools):
     For: ClassVar[Annotated[ToolType, ToolType.FOR_SELF]]
     project_id_required: ClassVar[Annotated[bool, True]]

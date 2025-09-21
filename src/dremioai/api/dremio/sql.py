@@ -203,17 +203,29 @@ async def get_results(
         )
         raise RuntimeError(f"Job {qs.id} failed: {emsg}")
 
-    if job.row_count == 0:
+    # Fetch the first page regardless of job.row_count. Some utility statements (e.g., SHOW ...)
+    # may not populate rowCount in the job metadata reliably.
+    first_page_limit = 500
+    first: JobResults = await _fetch_results(uri, pat, project_id, qs.id, 0, first_page_limit)
+
+    total_rows = first.row_count if first and hasattr(first, "row_count") else 0
+    if total_rows == 0 or not first.rows:
         return pd.DataFrame() if use_df else JobResultsWrapper([])
 
-    limit = min(500, job.row_count)
+    # If there are more rows beyond the first page, fetch the rest using the page size we used above
+    remaining_results: List[JobResults] = []
+    fetched = len(first.rows)
+    if total_rows > fetched:
+        page_limit = min(first_page_limit, total_rows)
+        remaining_results = await run_in_parallel(
+            [
+                _fetch_results(uri, pat, project_id, qs.id, off, page_limit)
+                for off in range(fetched, total_rows, page_limit)
+            ]
+        )
 
-    results = await run_in_parallel(
-        [
-            _fetch_results(uri, pat, project_id, qs.id, off, limit)
-            for off in range(0, job.row_count, limit)
-        ]
-    )
+    # Combine pages
+    results = [first] + remaining_results
     jr = JobResultsWrapper(itertools.chain(r for r in results))
 
     if use_df:

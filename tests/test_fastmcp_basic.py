@@ -108,10 +108,15 @@ async def test_create_fastmcp_server_and_register_tools():
                 "GetUsefulSystemTableNames": {},
                 "GetTableOrViewLineage": {"table_name": "test_table"},
                 "GetDescriptionOfTableOrSchema": {"name": "test_table"},
+                # New tools
+                "CreateSemanticModel": {"s": "SHOW FUNCTIONS"},
+                "QuerySemanticModel": {"s": "SELECT 1"},
+                "ListFunctions": {},
+                "DescribeFunction": {"function_name": "semantic_layer.yellow_taxi_eval"},
             }
             for tool in tools_list:
                 if (
-                    result := await fastmcp_server.call_tool(tool.name, args[tool.name])
+                    result := await fastmcp_server.call_tool(tool.name, args.get(tool.name, {}))
                 ) is not None:
                     successful_invocations += 1
 
